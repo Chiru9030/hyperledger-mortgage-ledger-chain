@@ -1,28 +1,13 @@
-# Dependencies
 node_modules/
-.pnp
-.pnp.js
-
-# Environment & Identities
+client/dist/
+client/build/
+server/uploads/
+data/
+*.db
+*.db-wal
+*.db-shm
 .env
-.env.local
-wallet/
-wallets/
-*.id
-*.pem
-*.key
-
-# Build & Dist
-build/
-dist/
-
-# Logs
-logs
-*.log
-npm-debug.log*
-
-# System & IDE
+.env.*
+!.env.example
 .DS_Store
-Thumbs.db
-.vscode/
-.idea/
+*.log

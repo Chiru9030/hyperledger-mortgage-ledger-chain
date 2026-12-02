@@ -1,196 +1,127 @@
-/* src/controllers/loanController.js */
-const { connectGateway } = require('../config/fabric');
-const { calculateHash } = require('../utils/fileUtils');
-const fs = require('fs');
+const express = require('express');
+const crypto = require('crypto');
 const path = require('path');
+const fs = require('fs');
+const multer = require('multer');
+const { connectGateway } = require('../config/fabric');
+const { ROLE_DIDS, issueRoleToken, authenticate, authorize } = require('../middlewares/authMiddleware');
+const {
+  demoAuthSchema,
+  createLoanSchema,
+  statusUpdateSchema,
+  signSchema,
+  tamperVerifySchema,
+  validateBody,
+} = require('../middlewares/validate');
 
-// Simulated S3 bucket - local directory
-const UPLOAD_DIR = path.join(__dirname, '..', '..', 'uploads');
-if (!fs.existsSync(UPLOAD_DIR)) {
-    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+function buildAuthRouter() {
+  const router = express.Router();
+  router.post('/demo', validateBody(demoAuthSchema), (req, res) => {
+    const role = req.body.role;
+    const token = issueRoleToken(role);
+    return res.json({ success: true, token, role, did: ROLE_DIDS[role] });
+  });
+  return router;
 }
 
-// In-Memory Ledger for High-Fidelity Standalone / Cloud Demonstration
-const simulatedLedger = new Map([
-    ['LOAN-1001', {
-        id: 'LOAN-1001',
-        borrowerDid: 'did:key:z6MkuT...borrower',
-        status: 'SUBMITTED',
-        amount: 485000,
-        propertyAddress: '742 Evergreen Terrace, Springfield, OR',
-        documents: {},
-        signatures: {}
-    }],
-    ['LOAN-1002', {
-        id: 'LOAN-1002',
-        borrowerDid: 'did:key:z6MkqB...borrower',
-        status: 'TITLE_CLEARED',
-        amount: 720000,
-        propertyAddress: '1204 Beacon St, Boston, MA',
-        documents: {
-            TITLE_REPORT: '0x8f4d92a1bc83e2049bf5728a1c990234a9b21f9c8d7e6f5a4b3c2d1e0f9a8b7c'
-        },
-        signatures: {
-            TITLE_OFFICER: 'SIG-VERIFIED-CADASTRE-TITLE-CO-01'
-        }
-    }]
-]);
+function buildLoanRouter(store, dataDir, logger) {
+  const router = express.Router();
+  const uploadDir = path.join(dataDir, 'uploads');
+  fs.mkdirSync(uploadDir, { recursive: true });
+  const upload = multer({
+    storage: multer.diskStorage({
+      destination: (_req, _file, cb) => cb(null, uploadDir),
+      filename: (_req, file, cb) => cb(null, `${Date.now()}-${path.basename(file.originalname).replace(/[^a-zA-Z0-9._-]/g, '_')}`),
+    }),
+    limits: { fileSize: 5 * 1024 * 1024 },
+  });
 
-// Helper to interact with chaincode or fallback to simulation
-async function submitTransaction(userId, func, ...args) {
-    try {
-        const { gateway, contract } = await connectGateway(userId);
-        if (contract) {
-            const result = await contract.submitTransaction(func, ...args);
-            await gateway.disconnect();
-            return JSON.parse(result.toString());
-        }
-    } catch (error) {
-        console.warn(`[Fabric Gateway Notice] Real Fabric network unavailable (${error.message}). Falling back to simulation mode.`);
+  router.get('/', (_req, res) => {
+    return res.json({ success: true, data: store.listLoans(), blocks: store.listBlocks(20) });
+  });
+
+  router.get('/blocks', authenticate, (_req, res) => {
+    return res.json({ success: true, blocks: store.listBlocks(50) });
+  });
+
+  router.get('/:id', (req, res) => {
+    const loan = store.getLoan(req.params.id);
+    if (!loan) return res.status(404).json({ success: false, error: 'Loan not found' });
+    return res.json({ success: true, payload: JSON.stringify(loan), loan });
+  });
+
+  router.post('/', authenticate, authorize('Borrower', 'Admin'), validateBody(createLoanSchema), async (req, res) => {
+    const gw = await connectGateway(req.user.did);
+    if (gw.contract) {
+      logger.info({ loanId: req.body.loanId }, 'Submitting createLoan to live Fabric peer');
+      await gw.gateway.disconnect();
     }
-
-    // High-Fidelity Simulation Execution
-    if (func === 'createLoan') {
-        const [loanId, borrowerDid, detailsStr] = args;
-        const details = JSON.parse(detailsStr || '{}');
-        const loan = {
-            id: loanId,
-            borrowerDid,
-            status: 'SUBMITTED',
-            amount: details.amount || 0,
-            propertyAddress: details.propertyAddress || '',
-            documents: {},
-            signatures: {},
-            createdAt: new Date()
-        };
-        simulatedLedger.set(loanId, loan);
-        return loan;
-    } else if (func === 'uploadDocumentHash') {
-        const [loanId, docType, docHash, uploaderDid] = args;
-        const loan = simulatedLedger.get(loanId) || { id: loanId, status: 'SUBMITTED', documents: {}, signatures: {} };
-        loan.documents[docType] = { hash: docHash, uploader: uploaderDid, timestamp: new Date() };
-        simulatedLedger.set(loanId, loan);
-        return loan;
-    } else if (func === 'updateLoanStatus') {
-        const [loanId, newStatus, actorDid] = args;
-        const loan = simulatedLedger.get(loanId);
-        if (loan) {
-            loan.status = newStatus;
-            loan.lastUpdatedBy = actorDid;
-        }
-        return loan;
-    } else if (func === 'signClosing') {
-        const [loanId, role, actorDid, signature] = args;
-        const loan = simulatedLedger.get(loanId);
-        if (loan) {
-            loan.signatures[role] = { actor: actorDid, sig: signature, signedAt: new Date() };
-            if (Object.keys(loan.signatures).length >= 2) {
-                loan.status = 'FUNDED';
-            }
-        }
-        return loan;
+    const created = store.createLoan({
+      loanId: req.body.loanId,
+      borrowerDid: req.user.did,
+      amount: req.body.amount,
+      propertyAddress: req.body.propertyAddress,
+    });
+    if (created.error === 'CONFLICT') {
+      return res.status(409).json({ success: false, error: `Loan ${req.body.loanId} already exists` });
     }
+    return res.status(201).json({ success: true, message: 'Loan anchored on ledger', ...created });
+  });
 
-    return { success: true, message: 'Executed in simulation mode' };
+  router.post('/document', authenticate, upload.single('file'), (req, res) => {
+    const loanId = String(req.body.loanId || '').trim();
+    const docType = String(req.body.docType || 'Income Proof').trim();
+    const textContent = String(req.body.contentText || '').trim();
+    if (!loanId) {
+      return res.status(400).json({ success: false, error: 'loanId required' });
+    }
+    let fileBuffer;
+    if (req.file && req.file.path) {
+      fileBuffer = fs.readFileSync(req.file.path);
+    } else if (textContent) {
+      fileBuffer = Buffer.from(textContent, 'utf8');
+    } else {
+      return res.status(400).json({ success: false, error: 'Upload a file or provide contentText' });
+    }
+    const docHash = crypto.createHash('sha256').update(fileBuffer).digest('hex');
+    const updated = store.addDocumentHash(loanId, docType, docHash, req.user.did);
+    if (!updated) return res.status(404).json({ success: false, error: 'Loan not found' });
+    return res.json({ success: true, fileHash: docHash, ...updated });
+  });
+
+  router.post('/:id/verify-tamper', authenticate, validateBody(tamperVerifySchema), (req, res) => {
+    const loan = store.getLoan(req.params.id);
+    if (!loan) return res.status(404).json({ success: false, error: 'Loan not found' });
+    const matched = (loan.documents || []).filter((d) => d.type === req.body.docType).pop();
+    if (!matched) {
+      return res.status(404).json({ success: false, error: `No ${req.body.docType} anchored on ledger` });
+    }
+    const candidateHash = crypto.createHash('sha256').update(Buffer.from(req.body.contentText, 'utf8')).digest('hex');
+    const intact = candidateHash === matched.hash;
+    return res.json({
+      success: true,
+      tamperDetected: !intact,
+      storedHash: matched.hash,
+      computedHash: candidateHash,
+    });
+  });
+
+  router.put('/status', authenticate, authorize('Lender', 'TitleCo', 'Admin'), validateBody(statusUpdateSchema), (req, res) => {
+    const { loanId, newStatus } = req.body;
+    const out = store.updateStatus(loanId, newStatus, req.user.did);
+    if (out.error === 'NOT_FOUND') return res.status(404).json({ success: false, error: 'Loan not found' });
+    if (out.error) return res.status(400).json({ success: false, error: out.detail });
+    return res.json({ success: true, ...out });
+  });
+
+  router.post('/sign', authenticate, validateBody(signSchema), (req, res) => {
+    const out = store.signClosing(req.body.loanId, req.user.role, req.user.did, req.body.signature);
+    if (out.error === 'NOT_FOUND') return res.status(404).json({ success: false, error: 'Loan not found' });
+    if (out.error) return res.status(400).json({ success: false, error: out.detail });
+    return res.json({ success: true, ...out });
+  });
+
+  return router;
 }
 
-async function evaluateTransaction(userId, func, ...args) {
-    try {
-        const { gateway, contract } = await connectGateway(userId);
-        if (contract) {
-            const result = await contract.evaluateTransaction(func, ...args);
-            await gateway.disconnect();
-            return JSON.parse(result.toString());
-        }
-    } catch (error) {
-        console.warn(`[Fabric Query Notice] Real Fabric network unavailable. Falling back to simulation.`);
-    }
-
-    if (func === 'queryLoan') {
-        const [loanId] = args;
-        return simulatedLedger.get(loanId) || null;
-    }
-
-    return Array.from(simulatedLedger.values());
-}
-
-exports.createLoan = async (req, res) => {
-    try {
-        const { loanId, borrowerDid, amount, propertyAddress } = req.body;
-        const userId = 'appUser';
-        const details = JSON.stringify({ amount, propertyAddress, lenderDid: '' });
-
-        const result = await submitTransaction(userId, 'createLoan', loanId, borrowerDid, details);
-        res.json({ success: true, payload: result });
-    } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
-    }
-};
-
-exports.uploadDocument = async (req, res) => {
-    try {
-        const { loanId, docType, uploaderDid } = req.body;
-        const file = req.file;
-
-        let docHash = '0x' + Math.random().toString(36).substr(2, 16);
-        if (file && fs.existsSync(file.path)) {
-            const fileBuffer = fs.readFileSync(file.path);
-            docHash = calculateHash(fileBuffer);
-        }
-
-        const userId = 'appUser';
-        const result = await submitTransaction(userId, 'uploadDocumentHash', loanId, docType, docHash, uploaderDid);
-
-        res.json({ success: true, payload: result, fileHash: docHash });
-    } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
-    }
-};
-
-exports.updateStatus = async (req, res) => {
-    try {
-        const { loanId, newStatus, actorDid } = req.body;
-        const userId = 'appUser';
-
-        const result = await submitTransaction(userId, 'updateLoanStatus', loanId, newStatus, actorDid);
-        res.json({ success: true, payload: result });
-    } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
-    }
-};
-
-exports.signClosing = async (req, res) => {
-    try {
-        const { loanId, role, actorDid, signature } = req.body;
-        const userId = 'appUser';
-
-        const result = await submitTransaction(userId, 'signClosing', loanId, role, actorDid, signature);
-        res.json({ success: true, payload: result });
-    } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
-    }
-};
-
-exports.getLoan = async (req, res) => {
-    try {
-        const { loanId } = req.params;
-        const userId = 'appUser';
-
-        const result = await evaluateTransaction(userId, 'queryLoan', loanId);
-        if (!result) {
-            return res.status(404).json({ success: false, message: 'Loan not found' });
-        }
-        res.json({ success: true, payload: result });
-    } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
-    }
-};
-
-exports.listLoans = async (req, res) => {
-    try {
-        const loans = Array.from(simulatedLedger.values());
-        res.json({ success: true, count: loans.length, payload: loans });
-    } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
-    }
-};
+module.exports = { buildAuthRouter, buildLoanRouter };

@@ -1,15 +1,14 @@
 {
-  "name": "chaincode",
+  "name": "mortgage-chaincode",
   "version": "1.0.0",
-  "description": "",
+  "description": "Hyperledger Fabric Smart Contract for Mortgage Origination",
   "main": "index.js",
-  "directories": {
-    "lib": "lib"
-  },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test tests/*.test.js"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC"
+  "license": "Apache-2.0",
+  "dependencies": {
+    "fabric-contract-api": "^2.5.4",
+    "fabric-shim": "^2.5.4"
+  }
 }

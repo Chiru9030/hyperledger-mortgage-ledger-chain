@@ -1,20 +1,31 @@
-version: '3.8'
-
 services:
-  server:
-    build: ./server
-    container_name: mortgage_fabric_server
-    restart: always
+  mortgage-ledger:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: hyperledger-mortgage-ledger
+    restart: unless-stopped
+    read_only: true
     ports:
-      - "3001:3001"
+      - "${PORT:-3001}:3001"
     environment:
       - PORT=3001
+      - NODE_ENV=${NODE_ENV:-production}
+      - DATA_DIR=/app/data
+      - CORS_ORIGINS=${CORS_ORIGINS:-}
+      - JWT_SECRET=${JWT_SECRET:-}
+      - FABRIC_CHANNEL=${FABRIC_CHANNEL:-mychannel}
+      - FABRIC_CHAINCODE=${FABRIC_CHAINCODE:-mortgage}
+      - FABRIC_CCP_PATH=${FABRIC_CCP_PATH:-}
+    tmpfs:
+      - /tmp
+    volumes:
+      - mortgage_data:/app/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/api/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
-  client:
-    build: ./client
-    container_name: mortgage_fabric_client
-    restart: always
-    ports:
-      - "3000:80"
-    depends_on:
-      - server
+volumes:
+  mortgage_data:

@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mortgage-ledger-config
+  namespace: mortgage-ledger
+data:
+  NODE_ENV: "production"
+  PORT: "3001"
+  DATA_DIR: "/app/data"
+  RATE_LIMIT_PER_MIN: "120"
+  FABRIC_CHANNEL: "mychannel"
+  FABRIC_CHAINCODE: "mortgage"
